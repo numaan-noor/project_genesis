@@ -1,0 +1,50 @@
+services:
+  genesis:
+    build: .
+    image: project-genesis:latest
+    container_name: genesis
+    ports:
+      - "8765:8765"
+    environment:
+      # SQLite is a real, file-based database -- zero extra services
+      # needed. The file is created automatically the first time
+      # Genesis boots (see genesis/core/storage/sqlite_backend.py).
+      GENESIS_STORAGE_BACKEND: sqlite
+      GENESIS_STORAGE_PATH: /app/data/db/genesis_state.db
+      # Must be 0.0.0.0 (not "localhost") for the port mapping above
+      # to actually reach the server inside the container.
+      GENESIS_HTTP_HOST: 0.0.0.0
+      GENESIS_HTTP_PORT: 8765
+    volumes:
+      # Bind mount (not a named volume): drop .txt training files into
+      # the data/corpus folder on your Windows machine and they show up
+      # here immediately, no rebuild needed.
+      - ./data/corpus:/app/data/corpus
+      # Named volumes: managed entirely by Docker, survive
+      # `docker compose down` / image rebuilds, no host path issues.
+      - genesis_brain_data:/app/data/brain
+      - genesis_db_data:/app/data/db
+    restart: unless-stopped
+
+  # Optional: a real client-server PostgreSQL database instead of the
+  # built-in SQLite file. Not started by default. To use it:
+  #   1) docker compose --profile postgres up -d --build
+  #   2) uncomment the "depends_on" and swap the environment block
+  #      above for the postgres one commented below.
+  postgres:
+    image: postgres:16-alpine
+    container_name: genesis-postgres
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: genesis
+      POSTGRES_PASSWORD: genesis
+      POSTGRES_DB: genesis
+    volumes:
+      - genesis_postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+volumes:
+  genesis_brain_data:
+  genesis_db_data:
+  genesis_postgres_data:

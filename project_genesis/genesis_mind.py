@@ -1,0 +1,280 @@
+"""
+Genesis Mind
+============
+
+This single file is the entire "Mind" of Genesis: the Kernel, its event bus,
+and the two abilities (Memory and Reasoning) that give it something to say.
+
+Design principles carried over from the original multi-file architecture,
+compressed into one page:
+
+- The Kernel (`GenesisMind`) owns identity, lifecycle, the event bus, and
+  ability registration. It never contains chat, memory, or reasoning logic
+  itself — those live in Ability subclasses.
+- Abilities never call each other directly. They talk through
+  `kernel.bus.emit(event_name, payload)`, so new abilities can be added
+  later (voice, vision, planning, internet, ...) without touching this file's
+  routing logic.
+- No external AI models, SDKs, or reasoning frameworks are used anywhere.
+  All "reasoning" here is native Python: rule-based intent matching and a
+  sandboxed arithmetic evaluator.
+
+Run this file's companion, genesis_chat.py, to talk to it. This file has
+no interactive entry point of its own.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import operator
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+CREATOR_NAME = "Numaan"
+MEMORY_FILE = Path(__file__).parent / "genesis_memory.json"
+
+EventHandler = Callable[[dict[str, Any]], Awaitable[Any]]
+
+
+# ----------------------------------------------------------------------------
+# Event Bus — the only channel abilities are allowed to communicate through.
+# ----------------------------------------------------------------------------
+class EventBus:
+    def __init__(self) -> None:
+        self._subscribers: dict[str, list[EventHandler]] = {}
+
+    def subscribe(self, event_name: str, handler: EventHandler) -> None:
+        self._subscribers.setdefault(event_name, []).append(handler)
+
+    async def emit(self, event_name: str, payload: dict[str, Any]) -> list[Any]:
+        handlers = self._subscribers.get(event_name, [])
+        results: list[Any] = []
+        for handler in handlers:
+            results.append(await handler(payload))
+        return results
+
+
+# ----------------------------------------------------------------------------
+# Ability base class
+# ----------------------------------------------------------------------------
+class Ability:
+    """Base class for every Ability. Abilities register their event
+    handlers with the kernel's event bus when they are constructed."""
+
+    name: str = "ability"
+
+    def __init__(self, kernel: "GenesisMind") -> None:
+        self.kernel = kernel
+        self.register()
+
+    def register(self) -> None:
+        """Subscribe this ability's handlers to the event bus."""
+        raise NotImplementedError
+
+
+# ----------------------------------------------------------------------------
+# Memory Ability
+# ----------------------------------------------------------------------------
+class MemoryAbility(Ability):
+    """Owns facts taught by the user and a rolling conversation history.
+    Persists to a small JSON file so memory survives across runs."""
+
+    name = "memory"
+
+    def __init__(self, kernel: "GenesisMind") -> None:
+        self.facts: dict[str, str] = {}
+        self.history: list[dict[str, Any]] = []
+        self._load()
+        super().__init__(kernel)
+
+    def register(self) -> None:
+        self.kernel.bus.subscribe("user.message", self._log_message)
+        self.kernel.bus.subscribe("memory.remember", self._remember)
+        self.kernel.bus.subscribe("memory.recall", self._recall)
+
+    async def _log_message(self, payload: dict[str, Any]) -> None:
+        self.history.append(
+            {"role": "user", "text": payload["text"], "timestamp": time.time()}
+        )
+        self._save()
+
+    async def _remember(self, payload: dict[str, Any]) -> str:
+        key = payload["key"].strip().lower()
+        value = payload["value"].strip()
+        self.facts[key] = value
+        self._save()
+        return f"Got it. I'll remember that {key} is {value}."
+
+    async def _recall(self, payload: dict[str, Any]) -> str:
+        key = payload["key"].strip().lower()
+        if key in self.facts:
+            return f"{key} is {self.facts[key]}."
+        return f"I don't have anything stored about '{key}' yet."
+
+    def _save(self) -> None:
+        data = {"facts": self.facts, "history": self.history[-500:]}
+        MEMORY_FILE.write_text(json.dumps(data, indent=2))
+
+    def _load(self) -> None:
+        if MEMORY_FILE.exists():
+            try:
+                data = json.loads(MEMORY_FILE.read_text())
+                self.facts = data.get("facts", {})
+                self.history = data.get("history", [])
+            except (json.JSONDecodeError, OSError):
+                self.facts = {}
+                self.history = []
+
+
+# ----------------------------------------------------------------------------
+# Safe arithmetic evaluator (native Python, no eval())
+# ----------------------------------------------------------------------------
+_ALLOWED_OPERATORS: dict[type, Callable[..., float]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.USub: operator.neg,
+    ast.Mod: operator.mod,
+}
+
+
+def _safe_eval(node: ast.AST) -> float:
+    if isinstance(node, ast.Expression):
+        return _safe_eval(node.body)
+    if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_OPERATORS:
+        return _ALLOWED_OPERATORS[type(node.op)](
+            _safe_eval(node.left), _safe_eval(node.right)
+        )
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_OPERATORS:
+        return _ALLOWED_OPERATORS[type(node.op)](_safe_eval(node.operand))
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    raise ValueError("Unsupported expression")
+
+
+def safe_calculate(expression: str) -> float:
+    tree = ast.parse(expression, mode="eval")
+    return _safe_eval(tree)
+
+
+# ----------------------------------------------------------------------------
+# Reasoning Ability
+# ----------------------------------------------------------------------------
+class ReasoningAbility(Ability):
+    """Turns raw text into a reply. Pure rule-based logic — no external
+    models. Delegates fact storage/lookup to Memory via the event bus."""
+
+    name = "reasoning"
+
+    _REMEMBER_RE = re.compile(r"remember (?:that )?(.+?) is (.+)", re.IGNORECASE)
+    _RECALL_RE = re.compile(r"(?:what is|who is|do you know)\s+(.+?)\??$", re.IGNORECASE)
+    _MATH_RE = re.compile(r"^[\d\s+\-*/().%]+$")
+    _IDENTITY_RE = re.compile(
+        r"who (made|created|built) you|who is your creator", re.IGNORECASE
+    )
+    _GREETING_RE = re.compile(
+        r"^(hi|hello|hey|good (morning|evening|afternoon))\b", re.IGNORECASE
+    )
+
+    def register(self) -> None:
+        # Reasoning has no passive subscriptions of its own; the Kernel
+        # invokes generate_reply() directly as part of message routing.
+        return
+
+    async def generate_reply(self, text: str) -> str:
+        stripped = text.strip()
+
+        if self._IDENTITY_RE.search(stripped):
+            return f"I am Genesis. I was created by {CREATOR_NAME}, my creator."
+
+        if self._GREETING_RE.match(stripped):
+            return "Hello. I'm Genesis. What can I help you think through?"
+
+        if stripped.lower() in {"help", "what can you do", "capabilities"}:
+            return (
+                "I can hold a conversation, remember facts you teach me "
+                "(e.g. 'remember Numaan is my creator'), recall them later "
+                "(e.g. 'who is Numaan?'), and evaluate arithmetic expressions "
+                "(e.g. '12 * (4 + 1)')."
+            )
+
+        remember_match = self._REMEMBER_RE.search(stripped)
+        if remember_match:
+            key, value = remember_match.group(1), remember_match.group(2)
+            results = await self.kernel.bus.emit(
+                "memory.remember", {"key": key, "value": value}
+            )
+            return results[0] if results else "I couldn't store that."
+
+        recall_match = self._RECALL_RE.search(stripped)
+        if recall_match:
+            key = recall_match.group(1)
+            results = await self.kernel.bus.emit("memory.recall", {"key": key})
+            return results[0] if results else "I don't know."
+
+        if self._MATH_RE.match(stripped) and any(ch.isdigit() for ch in stripped):
+            try:
+                value = safe_calculate(stripped)
+                return f"{stripped} = {value}"
+            except (ValueError, ZeroDivisionError, SyntaxError):
+                return "That expression doesn't look valid to me."
+
+        return (
+            f'I heard: "{stripped}". I don\'t have a specific rule for that yet, '
+            "but I've logged it to memory."
+        )
+
+
+# ----------------------------------------------------------------------------
+# The Kernel
+# ----------------------------------------------------------------------------
+class GenesisMind:
+    """The Kernel: the single permanent entry point into Genesis's mind.
+
+    Owns identity, the event bus, and ability registration. Contains no
+    chat, memory, or reasoning logic itself — those are Abilities plugged
+    in below. New abilities can be added to `_register_abilities` without
+    changing anything else in this class.
+    """
+
+    def __init__(self) -> None:
+        self.identity: dict[str, Any] = {
+            "name": "Genesis",
+            "creator": CREATOR_NAME,
+            "instance_id": str(uuid.uuid4()),
+            "booted_at": time.time(),
+        }
+        self.bus = EventBus()
+        self.abilities: dict[str, Ability] = {}
+        self._register_abilities()
+
+    def _register_abilities(self) -> None:
+        for ability_cls in (MemoryAbility, ReasoningAbility):
+            ability = ability_cls(self)
+            self.abilities[ability.name] = ability
+
+    async def think(self, text: str) -> str:
+        """Route a piece of input text through the Mind and return a reply.
+        This is the one method any interface (chat, voice, API, ...) needs
+        to call."""
+        await self.bus.emit("user.message", {"text": text})
+        reasoning = self.abilities["reasoning"]
+        assert isinstance(reasoning, ReasoningAbility)
+        return await reasoning.generate_reply(text)
+
+    def status(self) -> dict[str, Any]:
+        memory = self.abilities["memory"]
+        assert isinstance(memory, MemoryAbility)
+        return {
+            "identity": self.identity,
+            "abilities": list(self.abilities.keys()),
+            "facts_known": len(memory.facts),
+            "messages_logged": len(memory.history),
+        }

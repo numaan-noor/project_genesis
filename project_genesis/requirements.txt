@@ -1,0 +1,21 @@
+# Genesis core has zero required dependencies — everything in genesis/
+# runs on the Python 3.12+ standard library alone.
+
+# Required for the neural brain (genesis/brain/) -- a small, from-scratch
+# Transformer trained on your own text. This is a math/tensor library,
+# not an AI service: no network access is used once it's installed, and
+# no pretrained weights are downloaded. The Dockerfile installs the
+# CPU-only build to keep the image smaller; if you're running outside
+# Docker on a machine with an NVIDIA GPU, install a CUDA build instead
+# (see https://pytorch.org/get-started/locally/).
+torch>=2.2
+
+# Optional, for running the test suite:
+pytest>=8.0
+pytest-asyncio>=0.24
+
+# Optional storage backend drivers (only needed if you configure
+# storage_backend to "postgres", "mongodb", or "redis"):
+# psycopg[binary]
+# pymongo
+# redis
