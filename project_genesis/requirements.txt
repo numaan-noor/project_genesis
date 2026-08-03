@@ -19,3 +19,4 @@ pytest-asyncio>=0.24
 # psycopg[binary]
 # pymongo
 # redis
+requests

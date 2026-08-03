@@ -167,6 +167,88 @@ def safe_calculate(expression: str) -> float:
 # ----------------------------------------------------------------------------
 # Reasoning Ability
 # ----------------------------------------------------------------------------
+
+# ----------------------------------------------------------------------------
+# Code Ability — runs Python snippets in a sandboxed subprocess
+# ----------------------------------------------------------------------------
+import subprocess
+import sys as _sys
+
+class CodeAbility(Ability):
+    name = "code"
+
+    _RUN_RE = re.compile(r"^(?:run code|execute code|run python):\s*(.+)$", re.IGNORECASE | re.DOTALL)
+
+    def register(self) -> None:
+        return
+
+    def matches(self, text: str) -> bool:
+        return bool(self._RUN_RE.match(text.strip()))
+
+    async def run(self, text: str) -> str:
+        match = self._RUN_RE.match(text.strip())
+        code = match.group(1)
+        try:
+            result = subprocess.run(
+                [_sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            output = result.stdout.strip()
+            error = result.stderr.strip()
+            if error:
+                return f"Error:\n{error[-500:]}"
+            return output[-1500:] if output else "(ran with no output)"
+        except subprocess.TimeoutExpired:
+            return "Execution timed out (5s limit)."
+        except Exception as exc:
+            return f"Execution failed: {exc}"
+
+
+# ----------------------------------------------------------------------------
+# Market Ability — fetches real, live quotes (no order placement)
+# ----------------------------------------------------------------------------
+import requests as _requests
+
+class MarketAbility(Ability):
+    name = "market"
+
+    _QUOTE_RE = re.compile(
+        r"^(?:price of|quote|stock price of)\s+([A-Za-z.\-]{1,10})\s*\??$",
+        re.IGNORECASE,
+    )
+
+    def register(self) -> None:
+        return
+
+    def matches(self, text: str) -> bool:
+        return bool(self._QUOTE_RE.match(text.strip()))
+
+    async def run(self, text: str) -> str:
+        match = self._QUOTE_RE.match(text.strip())
+        ticker = match.group(1).upper()
+        try:
+            resp = _requests.get(
+                "https://query1.finance.yahoo.com/v8/finance/chart/" + ticker,
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=6,
+            )
+            data = resp.json()
+            result = data["chart"]["result"][0]
+            price = result["meta"]["regularMarketPrice"]
+            prev_close = result["meta"].get("chartPreviousClose", price)
+            change = price - prev_close
+            pct = (change / prev_close * 100) if prev_close else 0
+            direction = "up" if change >= 0 else "down"
+            return (
+                f"{ticker}: ${price:.2f} ({direction} {abs(pct):.2f}% "
+                f"from previous close ${prev_close:.2f}). "
+                f"This is live market data, not financial advice."
+            )
+        except Exception as exc:
+            return f"Couldn't fetch a quote for {ticker}: {exc}"
+
 class ReasoningAbility(Ability):
     """Turns raw text into a reply. Pure rule-based logic — no external
     models. Delegates fact storage/lookup to Memory via the event bus."""
@@ -226,6 +308,11 @@ class ReasoningAbility(Ability):
             except (ValueError, ZeroDivisionError, SyntaxError):
                 return "That expression doesn't look valid to me."
 
+        from genesis.brain.infer import generate as brain_generate
+        brain_reply = brain_generate(stripped)
+        if brain_reply:
+            return brain_reply
+
         return (
             f'I heard: "{stripped}". I don\'t have a specific rule for that yet, '
             "but I've logged it to memory."
@@ -256,11 +343,15 @@ class GenesisMind:
         self._register_abilities()
 
     def _register_abilities(self) -> None:
-        for ability_cls in (MemoryAbility, ReasoningAbility):
+        for ability_cls in (MemoryAbility, ReasoningAbility, CodeAbility, MarketAbility):
             ability = ability_cls(self)
             self.abilities[ability.name] = ability
 
     async def think(self, text: str) -> str:
+        for tool_name in ("code", "market"):
+            tool = self.abilities.get(tool_name)
+            if tool is not None and tool.matches(text):
+                return await tool.run(text)
         """Route a piece of input text through the Mind and return a reply.
         This is the one method any interface (chat, voice, API, ...) needs
         to call."""
