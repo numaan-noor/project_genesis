@@ -218,36 +218,126 @@ class MarketAbility(Ability):
         r"^(?:price of|quote|stock price of)\s+([A-Za-z.\-]{1,10})\s*\??$",
         re.IGNORECASE,
     )
+    _HISTORY_RE = re.compile(
+        r"^(?:history of|historical prices? of)\s+([A-Za-z.\-]{1,10})\s*\??$",
+        re.IGNORECASE,
+    )
+    _SMA_RE = re.compile(
+        r"^(?:sma|moving average) of\s+([A-Za-z.\-]{1,10})\s*\??$",
+        re.IGNORECASE,
+    )
+    _RSI_RE = re.compile(
+        r"^rsi of\s+([A-Za-z.\-]{1,10})\s*\??$",
+        re.IGNORECASE,
+    )
 
     def register(self) -> None:
         return
 
     def matches(self, text: str) -> bool:
-        return bool(self._QUOTE_RE.match(text.strip()))
+        stripped = text.strip()
+        return bool(
+            self._QUOTE_RE.match(stripped)
+            or self._HISTORY_RE.match(stripped)
+            or self._SMA_RE.match(stripped)
+            or self._RSI_RE.match(stripped)
+        )
+
+    def _fetch_closes(self, ticker: str, days: int = 30) -> list[float]:
+        resp = _requests.get(
+            "https://query1.finance.yahoo.com/v8/finance/chart/" + ticker,
+            params={"range": f"{days}d", "interval": "1d"},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=6,
+        )
+        data = resp.json()
+        result = data["chart"]["result"][0]
+        closes = result["indicators"]["quote"][0]["close"]
+        return [c for c in closes if c is not None]
+
+    def _rsi(self, closes: list[float], period: int = 14) -> float | None:
+        if len(closes) < period + 1:
+            return None
+        gains, losses = [], []
+        for i in range(1, len(closes)):
+            diff = closes[i] - closes[i - 1]
+            gains.append(max(diff, 0))
+            losses.append(max(-diff, 0))
+        avg_gain = sum(gains[-period:]) / period
+        avg_loss = sum(losses[-period:]) / period
+        if avg_loss == 0:
+            return 100.0
+        rs = avg_gain / avg_loss
+        return 100 - (100 / (1 + rs))
 
     async def run(self, text: str) -> str:
-        match = self._QUOTE_RE.match(text.strip())
-        ticker = match.group(1).upper()
-        try:
-            resp = _requests.get(
-                "https://query1.finance.yahoo.com/v8/finance/chart/" + ticker,
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=6,
-            )
-            data = resp.json()
-            result = data["chart"]["result"][0]
-            price = result["meta"]["regularMarketPrice"]
-            prev_close = result["meta"].get("chartPreviousClose", price)
-            change = price - prev_close
-            pct = (change / prev_close * 100) if prev_close else 0
-            direction = "up" if change >= 0 else "down"
-            return (
-                f"{ticker}: ${price:.2f} ({direction} {abs(pct):.2f}% "
-                f"from previous close ${prev_close:.2f}). "
-                f"This is live market data, not financial advice."
-            )
-        except Exception as exc:
-            return f"Couldn't fetch a quote for {ticker}: {exc}"
+        stripped = text.strip()
+
+        quote_match = self._QUOTE_RE.match(stripped)
+        if quote_match:
+            ticker = quote_match.group(1).upper()
+            try:
+                resp = _requests.get(
+                    "https://query1.finance.yahoo.com/v8/finance/chart/" + ticker,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=6,
+                )
+                data = resp.json()
+                result = data["chart"]["result"][0]
+                price = result["meta"]["regularMarketPrice"]
+                prev_close = result["meta"].get("chartPreviousClose", price)
+                change = price - prev_close
+                pct = (change / prev_close * 100) if prev_close else 0
+                direction = "up" if change >= 0 else "down"
+                return (
+                    f"{ticker}: ${price:.2f} ({direction} {abs(pct):.2f}% "
+                    f"from previous close ${prev_close:.2f}). "
+                    f"This is live market data, not financial advice."
+                )
+            except Exception as exc:
+                return f"Couldn't fetch a quote for {ticker}: {exc}"
+
+        history_match = self._HISTORY_RE.match(stripped)
+        if history_match:
+            ticker = history_match.group(1).upper()
+            try:
+                closes = self._fetch_closes(ticker, days=10)
+                formatted = ", ".join(f"${c:.2f}" for c in closes[-10:])
+                return f"{ticker} last {len(closes[-10:])} closes: {formatted}. Not financial advice."
+            except Exception as exc:
+                return f"Couldn't fetch history for {ticker}: {exc}"
+
+        sma_match = self._SMA_RE.match(stripped)
+        if sma_match:
+            ticker = sma_match.group(1).upper()
+            try:
+                closes = self._fetch_closes(ticker, days=30)
+                if len(closes) < 20:
+                    return f"Not enough data for a 20-day SMA on {ticker}."
+                sma20 = sum(closes[-20:]) / 20
+                current = closes[-1]
+                position = "above" if current > sma20 else "below"
+                return (
+                    f"{ticker} 20-day SMA: ${sma20:.2f}. Current price ${current:.2f} "
+                    f"is {position} the average. Not financial advice."
+                )
+            except Exception as exc:
+                return f"Couldn't compute SMA for {ticker}: {exc}"
+
+        rsi_match = self._RSI_RE.match(stripped)
+        if rsi_match:
+            ticker = rsi_match.group(1).upper()
+            try:
+                closes = self._fetch_closes(ticker, days=30)
+                rsi_value = self._rsi(closes)
+                if rsi_value is None:
+                    return f"Not enough data for a 14-day RSI on {ticker}."
+                zone = "overbought" if rsi_value > 70 else "oversold" if rsi_value < 30 else "neutral"
+                return f"{ticker} 14-day RSI: {rsi_value:.1f} ({zone} zone). Not financial advice."
+            except Exception as exc:
+                return f"Couldn't compute RSI for {ticker}: {exc}"
+
+        return "I couldn't parse that market request."
 
 class ReasoningAbility(Ability):
     """Turns raw text into a reply. Pure rule-based logic — no external
