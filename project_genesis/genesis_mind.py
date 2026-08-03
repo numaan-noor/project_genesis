@@ -451,6 +451,96 @@ class PortfolioAbility(Ability):
 
         return "I couldn't parse that portfolio command."
 
+class DevAbility(Ability):
+    name = "dev"
+
+    WORKSPACE = Path("data/workspace")
+
+    _WRITE_RE = re.compile(r"^write file\s+([\w./\-]+):\s*(.+)$", re.IGNORECASE | re.DOTALL)
+    _READ_RE = re.compile(r"^read file\s+([\w./\-]+)$", re.IGNORECASE)
+    _LIST_RE = re.compile(r"^list files$", re.IGNORECASE)
+    _LINT_RE = re.compile(r"^lint file\s+([\w./\-]+)$", re.IGNORECASE)
+    _TEST_RE = re.compile(r"^run tests$", re.IGNORECASE)
+
+    def register(self) -> None:
+        self.WORKSPACE.mkdir(parents=True, exist_ok=True)
+
+    def matches(self, text: str) -> bool:
+        stripped = text.strip()
+        return bool(
+            self._WRITE_RE.match(stripped)
+            or self._READ_RE.match(stripped)
+            or self._LIST_RE.match(stripped)
+            or self._LINT_RE.match(stripped)
+            or self._TEST_RE.match(stripped)
+        )
+
+    def _safe_path(self, relative: str) -> Path | None:
+        candidate = (self.WORKSPACE / relative).resolve()
+        workspace_root = self.WORKSPACE.resolve()
+        if workspace_root not in candidate.parents and candidate != workspace_root:
+            return None
+        return candidate
+
+    async def run(self, text: str) -> str:
+        stripped = text.strip()
+
+        write_match = self._WRITE_RE.match(stripped)
+        if write_match:
+            rel_path, content = write_match.group(1), write_match.group(2)
+            path = self._safe_path(rel_path)
+            if path is None:
+                return "That path escapes the workspace — not allowed."
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+            return f"Wrote {len(content)} characters to {rel_path}."
+
+        read_match = self._READ_RE.match(stripped)
+        if read_match:
+            rel_path = read_match.group(1)
+            path = self._safe_path(rel_path)
+            if path is None:
+                return "That path escapes the workspace — not allowed."
+            if not path.exists():
+                return f"{rel_path} doesn't exist in the workspace."
+            return path.read_text()[:2000]
+
+        if self._LIST_RE.match(stripped):
+            files = [str(p.relative_to(self.WORKSPACE)) for p in self.WORKSPACE.rglob("*") if p.is_file()]
+            return "Workspace files: " + (", ".join(files) if files else "(empty)")
+
+        lint_match = self._LINT_RE.match(stripped)
+        if lint_match:
+            rel_path = lint_match.group(1)
+            path = self._safe_path(rel_path)
+            if path is None:
+                return "That path escapes the workspace — not allowed."
+            if not path.exists():
+                return f"{rel_path} doesn't exist in the workspace."
+            source = path.read_text()
+            try:
+                compile(source, rel_path, "exec")
+                return f"{rel_path}: no syntax errors."
+            except SyntaxError as exc:
+                return f"{rel_path}: SyntaxError at line {exc.lineno}: {exc.msg}"
+
+        if self._TEST_RE.match(stripped):
+            try:
+                result = subprocess.run(
+                    [_sys.executable, "-m", "pytest", str(self.WORKSPACE), "-v", "--tb=short"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                output = (result.stdout + result.stderr).strip()
+                return output[-2000:] if output else "No tests found or no output."
+            except subprocess.TimeoutExpired:
+                return "Test run timed out (30s limit)."
+            except Exception as exc:
+                return f"Test run failed: {exc}"
+
+        return "I couldn't parse that dev command."
+
 class ReasoningAbility(Ability):
     """Turns raw text into a reply. Pure rule-based logic — no external
     models. Delegates fact storage/lookup to Memory via the event bus."""
@@ -545,12 +635,12 @@ class GenesisMind:
         self._register_abilities()
 
     def _register_abilities(self) -> None:
-        for ability_cls in (MemoryAbility, ReasoningAbility, CodeAbility, MarketAbility, PortfolioAbility):
+        for ability_cls in (MemoryAbility, ReasoningAbility, CodeAbility, MarketAbility, PortfolioAbility, DevAbility):
             ability = ability_cls(self)
             self.abilities[ability.name] = ability
 
     async def think(self, text: str) -> str:
-        for tool_name in ("code", "market", "portfolio"):
+        for tool_name in ("code", "market", "portfolio", "dev"):
             tool = self.abilities.get(tool_name)
             if tool is not None and tool.matches(text):
                 return await tool.run(text)
