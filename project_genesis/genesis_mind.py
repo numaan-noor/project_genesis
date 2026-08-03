@@ -339,6 +339,118 @@ class MarketAbility(Ability):
 
         return "I couldn't parse that market request."
 
+class PortfolioAbility(Ability):
+    name = "portfolio"
+
+    _BUY_RE = re.compile(r"^buy\s+(\d+)\s+(?:shares? of\s+)?([A-Za-z.\-]{1,10})$", re.IGNORECASE)
+    _SELL_RE = re.compile(r"^sell\s+(\d+)\s+(?:shares? of\s+)?([A-Za-z.\-]{1,10})$", re.IGNORECASE)
+    _PORTFOLIO_RE = re.compile(r"^(?:show |view )?(?:my )?portfolio$", re.IGNORECASE)
+    _RESET_RE = re.compile(r"^reset portfolio$", re.IGNORECASE)
+
+    STARTING_CASH = 10000.0
+    STATE_PATH = Path("data/portfolio/state.json")
+
+    def register(self) -> None:
+        self.STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        self._load()
+
+    def _load(self) -> None:
+        if self.STATE_PATH.exists():
+            self.state = json.loads(self.STATE_PATH.read_text())
+        else:
+            self.state = {"cash": self.STARTING_CASH, "holdings": {}}
+            self._save()
+
+    def _save(self) -> None:
+        self.STATE_PATH.write_text(json.dumps(self.state, indent=2))
+
+    def matches(self, text: str) -> bool:
+        stripped = text.strip()
+        return bool(
+            self._BUY_RE.match(stripped)
+            or self._SELL_RE.match(stripped)
+            or self._PORTFOLIO_RE.match(stripped)
+            or self._RESET_RE.match(stripped)
+        )
+
+    def _live_price(self, ticker: str) -> float:
+        resp = _requests.get(
+            "https://query1.finance.yahoo.com/v8/finance/chart/" + ticker,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=6,
+        )
+        data = resp.json()
+        return data["chart"]["result"][0]["meta"]["regularMarketPrice"]
+
+    async def run(self, text: str) -> str:
+        stripped = text.strip()
+
+        if self._RESET_RE.match(stripped):
+            self.state = {"cash": self.STARTING_CASH, "holdings": {}}
+            self._save()
+            return f"Portfolio reset. Starting cash: ${self.STARTING_CASH:,.2f} (simulated, not real money)."
+
+        buy_match = self._BUY_RE.match(stripped)
+        if buy_match:
+            qty, ticker = int(buy_match.group(1)), buy_match.group(2).upper()
+            try:
+                price = self._live_price(ticker)
+            except Exception as exc:
+                return f"Couldn't get a price for {ticker}: {exc}"
+            cost = price * qty
+            if cost > self.state["cash"]:
+                return (
+                    f"Not enough simulated cash: {qty} shares of {ticker} at "
+                    f"${price:.2f} costs ${cost:,.2f}, you have ${self.state['cash']:,.2f}."
+                )
+            self.state["cash"] -= cost
+            self.state["holdings"][ticker] = self.state["holdings"].get(ticker, 0) + qty
+            self._save()
+            return (
+                f"[SIMULATED] Bought {qty} {ticker} @ ${price:.2f} = ${cost:,.2f}. "
+                f"Remaining cash: ${self.state['cash']:,.2f}. No real money moved."
+            )
+
+        sell_match = self._SELL_RE.match(stripped)
+        if sell_match:
+            qty, ticker = int(sell_match.group(1)), sell_match.group(2).upper()
+            held = self.state["holdings"].get(ticker, 0)
+            if qty > held:
+                return f"You only hold {held} simulated shares of {ticker}, can't sell {qty}."
+            try:
+                price = self._live_price(ticker)
+            except Exception as exc:
+                return f"Couldn't get a price for {ticker}: {exc}"
+            proceeds = price * qty
+            self.state["holdings"][ticker] -= qty
+            if self.state["holdings"][ticker] == 0:
+                del self.state["holdings"][ticker]
+            self.state["cash"] += proceeds
+            self._save()
+            return (
+                f"[SIMULATED] Sold {qty} {ticker} @ ${price:.2f} = ${proceeds:,.2f}. "
+                f"Cash: ${self.state['cash']:,.2f}. No real money moved."
+            )
+
+        if self._PORTFOLIO_RE.match(stripped):
+            lines = [f"Cash: ${self.state['cash']:,.2f}"]
+            total = self.state["cash"]
+            for ticker, qty in self.state["holdings"].items():
+                try:
+                    price = self._live_price(ticker)
+                except Exception:
+                    price = None
+                if price is not None:
+                    value = price * qty
+                    total += value
+                    lines.append(f"{ticker}: {qty} shares @ ${price:.2f} = ${value:,.2f}")
+                else:
+                    lines.append(f"{ticker}: {qty} shares (price unavailable)")
+            lines.append(f"Total portfolio value: ${total:,.2f} (simulated)")
+            return " | ".join(lines)
+
+        return "I couldn't parse that portfolio command."
+
 class ReasoningAbility(Ability):
     """Turns raw text into a reply. Pure rule-based logic — no external
     models. Delegates fact storage/lookup to Memory via the event bus."""
@@ -433,12 +545,12 @@ class GenesisMind:
         self._register_abilities()
 
     def _register_abilities(self) -> None:
-        for ability_cls in (MemoryAbility, ReasoningAbility, CodeAbility, MarketAbility):
+        for ability_cls in (MemoryAbility, ReasoningAbility, CodeAbility, MarketAbility, PortfolioAbility):
             ability = ability_cls(self)
             self.abilities[ability.name] = ability
 
     async def think(self, text: str) -> str:
-        for tool_name in ("code", "market"):
+        for tool_name in ("code", "market", "portfolio"):
             tool = self.abilities.get(tool_name)
             if tool is not None and tool.matches(text):
                 return await tool.run(text)
