@@ -177,7 +177,7 @@ import sys as _sys
 class CodeAbility(Ability):
     name = "code"
 
-    _RUN_RE = re.compile(r"^(?:run code|execute code|run python):\s*(.+)$", re.IGNORECASE | re.DOTALL)
+    _RUN_RE = re.compile(r"^(?:run code|execute code|run python|execute|python):\s*(.+)$", re.IGNORECASE | re.DOTALL)
 
     def register(self) -> None:
         return
@@ -457,9 +457,12 @@ class DevAbility(Ability):
     WORKSPACE = Path("data/workspace")
 
     _WRITE_RE = re.compile(r"^write file\s+([\w./\-]+):\s*(.+)$", re.IGNORECASE | re.DOTALL)
+    _APPEND_RE = re.compile(r"^append (?:to )?file\s+([\w./\-]+):\s*(.+)$", re.IGNORECASE | re.DOTALL)
+    _DELETE_RE = re.compile(r"^delete file\s+([\w./\-]+)$", re.IGNORECASE)
     _READ_RE = re.compile(r"^read file\s+([\w./\-]+)$", re.IGNORECASE)
     _LIST_RE = re.compile(r"^list files$", re.IGNORECASE)
     _LINT_RE = re.compile(r"^lint file\s+([\w./\-]+)$", re.IGNORECASE)
+    _FORMAT_RE = re.compile(r"^format file\s+([\w./\-]+)$", re.IGNORECASE)
     _TEST_RE = re.compile(r"^run tests$", re.IGNORECASE)
 
     def register(self) -> None:
@@ -469,9 +472,12 @@ class DevAbility(Ability):
         stripped = text.strip()
         return bool(
             self._WRITE_RE.match(stripped)
+            or self._APPEND_RE.match(stripped)
+            or self._DELETE_RE.match(stripped)
             or self._READ_RE.match(stripped)
             or self._LIST_RE.match(stripped)
             or self._LINT_RE.match(stripped)
+            or self._FORMAT_RE.match(stripped)
             or self._TEST_RE.match(stripped)
         )
 
@@ -494,6 +500,28 @@ class DevAbility(Ability):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
             return f"Wrote {len(content)} characters to {rel_path}."
+
+        append_match = self._APPEND_RE.match(stripped)
+        if append_match:
+            rel_path, content = append_match.group(1), append_match.group(2)
+            path = self._safe_path(rel_path)
+            if path is None:
+                return "That path escapes the workspace — not allowed."
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a") as f:
+                f.write(content)
+            return f"Appended {len(content)} characters to {rel_path}."
+
+        delete_match = self._DELETE_RE.match(stripped)
+        if delete_match:
+            rel_path = delete_match.group(1)
+            path = self._safe_path(rel_path)
+            if path is None:
+                return "That path escapes the workspace — not allowed."
+            if not path.exists():
+                return f"{rel_path} doesn't exist."
+            path.unlink()
+            return f"Deleted {rel_path}."
 
         read_match = self._READ_RE.match(stripped)
         if read_match:
@@ -523,6 +551,27 @@ class DevAbility(Ability):
                 return f"{rel_path}: no syntax errors."
             except SyntaxError as exc:
                 return f"{rel_path}: SyntaxError at line {exc.lineno}: {exc.msg}"
+
+        format_match = self._FORMAT_RE.match(stripped)
+        if format_match:
+            rel_path = format_match.group(1)
+            path = self._safe_path(rel_path)
+            if path is None:
+                return "That path escapes the workspace — not allowed."
+            if not path.exists():
+                return f"{rel_path} doesn't exist in the workspace."
+            try:
+                result = subprocess.run(
+                    [_sys.executable, "-m", "black", str(path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if result.returncode == 0:
+                    return f"{rel_path} formatted with black."
+                return f"black failed: {result.stderr.strip()[-500:]}"
+            except Exception as exc:
+                return f"Formatting failed: {exc}"
 
         if self._TEST_RE.match(stripped):
             try:
