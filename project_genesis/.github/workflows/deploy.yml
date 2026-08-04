@@ -1,0 +1,29 @@
+name: Deploy to Genesis VM
+
+   on:
+     push:
+       branches: [main]
+       paths:
+         - "project_genesis/data/brain/**"
+         - "project_genesis/data/corpus/**"
+         - "project_genesis/genesis_mind.py"
+         - "project_genesis/genesis_server.py"
+         - "project_genesis/genesis/**"
+     workflow_dispatch: {}
+
+   jobs:
+     deploy:
+       runs-on: ubuntu-latest
+       steps:
+         - name: Deploy and restart Genesis
+           uses: appleboy/ssh-action@v1.0.3
+           with:
+             host: ${{ secrets.ORACLE_HOST }}
+             username: ${{ secrets.ORACLE_USER }}
+             key: ${{ secrets.ORACLE_SSH_KEY }}
+             script: |
+               cd ~/project_genesis/project_genesis
+               git pull
+               sudo systemctl restart genesis
+               sleep 2
+               sudo systemctl is-active genesis
