@@ -590,6 +590,71 @@ class DevAbility(Ability):
 
         return "I couldn't parse that dev command."
 
+class WebAbility(Ability):
+    name = "web"
+
+    _SEARCH_RE = re.compile(r"^search (?:the )?web for\s+(.+)$", re.IGNORECASE)
+    _FETCH_RE = re.compile(r"^(?:fetch|read)\s+(?:page|url)\s+(https?://\S+)$", re.IGNORECASE)
+
+    def register(self) -> None:
+        return
+
+    def matches(self, text: str) -> bool:
+        stripped = text.strip()
+        return bool(self._SEARCH_RE.match(stripped) or self._FETCH_RE.match(stripped))
+
+    def _strip_tags(self, html: str) -> str:
+        text = re.sub(r"<script.*?</script>", " ", html, flags=re.DOTALL | re.IGNORECASE)
+        text = re.sub(r"<style.*?</style>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(r"\s+", " ", text)
+        return text.strip()
+
+    async def run(self, text: str) -> str:
+        stripped = text.strip()
+
+        search_match = self._SEARCH_RE.match(stripped)
+        if search_match:
+            query = search_match.group(1)
+            try:
+                resp = _requests.post(
+                    "https://html.duckduckgo.com/html/",
+                    data={"q": query},
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=8,
+                )
+                html = resp.text
+                titles = re.findall(r'class="result__a"[^>]*>(.*?)</a>', html, re.DOTALL)
+                urls = re.findall(r'class="result__a"\s+href="([^"]+)"', html)
+                snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', html, re.DOTALL)
+                results = []
+                for i in range(min(3, len(titles))):
+                    title = self._strip_tags(titles[i])
+                    url = urls[i] if i < len(urls) else ""
+                    snippet = self._strip_tags(snippets[i]) if i < len(snippets) else ""
+                    results.append(f"{i+1}. {title} — {snippet[:150]} ({url})")
+                if not results:
+                    return f"No search results found for '{query}'."
+                return " | ".join(results)
+            except Exception as exc:
+                return f"Web search failed: {exc}"
+
+        fetch_match = self._FETCH_RE.match(stripped)
+        if fetch_match:
+            url = fetch_match.group(1)
+            try:
+                resp = _requests.get(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=8,
+                )
+                text_content = self._strip_tags(resp.text)
+                return text_content[:1500] if text_content else "(page had no readable text)"
+            except Exception as exc:
+                return f"Couldn't fetch {url}: {exc}"
+
+        return "I couldn't parse that web command."
+
 class ReasoningAbility(Ability):
     """Turns raw text into a reply. Pure rule-based logic — no external
     models. Delegates fact storage/lookup to Memory via the event bus."""
@@ -684,12 +749,12 @@ class GenesisMind:
         self._register_abilities()
 
     def _register_abilities(self) -> None:
-        for ability_cls in (MemoryAbility, ReasoningAbility, CodeAbility, MarketAbility, PortfolioAbility, DevAbility):
+        for ability_cls in (MemoryAbility, ReasoningAbility, CodeAbility, MarketAbility, PortfolioAbility, DevAbility, WebAbility):
             ability = ability_cls(self)
             self.abilities[ability.name] = ability
 
     async def think(self, text: str) -> str:
-        for tool_name in ("code", "market", "portfolio", "dev"):
+        for tool_name in ("code", "market", "portfolio", "dev", "web"):
             tool = self.abilities.get(tool_name)
             if tool is not None and tool.matches(text):
                 return await tool.run(text)
