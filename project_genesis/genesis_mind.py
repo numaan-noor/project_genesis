@@ -670,6 +670,11 @@ class ReasoningAbility(Ability):
     _GREETING_RE = re.compile(
         r"^(hi|hello|hey|good (morning|evening|afternoon))\b", re.IGNORECASE
     )
+    _CAPABILITY_RE = re.compile(
+        r"(can you code|do you know how to code|are you a (programmer|coder|developer)|"
+        r"what can you do|what are your (capabilities|abilities|skills)|help\b)",
+        re.IGNORECASE,
+    )
 
     def register(self) -> None:
         # Reasoning has no passive subscriptions of its own; the Kernel
@@ -685,12 +690,17 @@ class ReasoningAbility(Ability):
         if self._GREETING_RE.match(stripped):
             return "Hello. I'm Genesis. What can I help you think through?"
 
-        if stripped.lower() in {"help", "what can you do", "capabilities"}:
+        if self._CAPABILITY_RE.search(stripped):
             return (
-                "I can hold a conversation, remember facts you teach me "
-                "(e.g. 'remember Numaan is my creator'), recall them later "
-                "(e.g. 'who is Numaan?'), and evaluate arithmetic expressions "
-                "(e.g. '12 * (4 + 1)')."
+                "I'm not a code-generating AI — I can't write code from a description. "
+                "What I CAN do, for real: run Python ('run code: print(1+1)'), "
+                "manage files in a sandbox ('write file x.py: ...', 'read file x.py', "
+                "'lint file x.py', 'format file x.py', 'run tests'), fetch live stock "
+                "quotes and indicators ('price of AAPL', 'rsi of AAPL'), track a "
+                "simulated portfolio ('buy 5 shares of AAPL', 'portfolio'), search the "
+                "real web ('search web for ...', 'fetch page <url>'), remember facts "
+                "you teach me, and do arithmetic. Anything outside those exact commands "
+                "goes to my small trained model, which is honestly still pretty rough."
             )
 
         remember_match = self._REMEMBER_RE.search(stripped)
